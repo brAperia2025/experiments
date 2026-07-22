@@ -1,0 +1,5 @@
+[
+  { "tag_name": "v2.62.0", "name": "GitHub CLI 2.62.0", "published_at": "2024-11-20T17:02:11Z", "draft": false, "prerelease": false },
+  { "tag_name": "v2.61.0", "name": "GitHub CLI 2.61.0", "published_at": "2024-11-06T15:31:44Z", "draft": false, "prerelease": false },
+  { "tag_name": "v2.63.0-pre", "name": "pre", "published_at": "2024-11-25T00:00:00Z", "draft": true, "prerelease": true }
+]

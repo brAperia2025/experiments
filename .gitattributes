@@ -1,0 +1,5 @@
+# sw-dev: keep hook scripts LF so the RED selftest hashes/behaves identically on
+# every OS and in CI (a CRLF flip must never be a spurious diff).
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.js  text eol=lf

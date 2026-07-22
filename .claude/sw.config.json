@@ -1,0 +1,12 @@
+{
+  "testCommand": "node --test tests/cache.test.js tests/format.test.js",
+  "testFileRegex": "\\.test\\.[^.\\\\/]+$",
+  "ci": {
+    "fast":  { "build": "skip", "typecheck": "skip", "lint": "skip",
+               "test": "node --test tests/cache.test.js tests/format.test.js",
+               "e2e": "node --test tests/e2e/list.test.js",
+               "contracts": "node --test tests/contract/releases.contract.test.js" },
+    "prove": { "liveHealthcheck": "skip", "migrations": "skip", "coverageFloor": "skip" },
+    "mutation": { "command": "skip", "timeoutMinutes": 120 }
+  }
+}

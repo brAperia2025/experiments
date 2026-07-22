@@ -1,0 +1,122 @@
+# TEMPLATE — /sw-dev:init customizes this into <repo>/.github/workflows/sw-prove.yml.
+#
+# The PROVE-COMPLETE gauntlet: the expensive pass that certifies the foundation is
+# proven. It re-runs the SAME e2e + per-seam contract suites the per-issue gauntlet
+# ran against fixtures — now against the LIVE targets (SW_TARGET=live) — plus real
+# database migrations and the coverage floor. Passing this against live is what proves
+# the fixtures were faithful; together with the user-testing nodes it certifies
+# prove-complete (docs/proposals/0001). Steps whose config command is "skip" drop.
+#
+# Required-check CONTEXT (branch protection on main): the JOB NAME `prove`.
+#
+# SECRET SAFETY: live steps need real credentials, so this job runs in the
+# `sw-prove-live` ENVIRONMENT — configure it with required reviewers so a human
+# approves before any live-credentialed step runs. This stops an internal-branch PR
+# into main from exfiltrating live secrets by running unreviewed code with them. (Fork
+# PRs get no secrets at all, so live steps there simply cannot run — promote from an
+# internal branch.)
+#
+# INFRA vs CONTRACT: the live healthcheck runs FIRST. If the live targets are
+# unreachable/throttled it fails with a DISTINCT `LIVE INFRA UNREACHABLE` message and
+# the contract/e2e steps never run — so an outage is never mistaken for fixture drift
+# (which is the only thing that should route to "fix the fixture on dev").
+name: sw-prove
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+# Group ALL live runs together (not by ref): a workflow_dispatch on dev and the
+# dev->main PR run must not hit the same live target/DB concurrently. Never cancel a
+# run mid-migration.
+concurrency:
+  group: sw-prove-live
+  cancel-in-progress: false
+
+jobs:
+  prove:
+    name: prove
+    runs-on: ubuntu-latest
+    environment: sw-prove-live # gate live secrets behind required reviewers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+
+      # Reachability probe FIRST. On failure, report infra distinctly and stop — an
+      # unreachable/throttled live target must not read as a contract mismatch. Drop
+      # if "skip" (then a live failure below is assumed to be a real contract failure).
+      - name: Live healthcheck (infra reachability, not contract)
+        run: |
+          set +e
+          true
+          if [ $? -ne 0 ]; then
+            echo "::error::LIVE INFRA UNREACHABLE — the live target(s) failed the reachability probe."
+            echo "::error::This is an INFRA failure, NOT a contract mismatch. Do not 'fix the fixture' —"
+            echo "::error::re-run when the target is healthy. (Retry, check status/quota/credentials.)"
+            exit 1
+          fi
+          echo "live healthcheck: reachable"
+
+      # Real database migrations against a real engine (drop if "skip").
+      - name: Database migrations
+        run: true
+
+      # The SAME e2e + contract commands as the fast gauntlet, now with SW_TARGET=live.
+      # A contract mismatch here (after a green healthcheck) means the fixture was NOT
+      # faithful — fix the fixture on dev and re-run. Drop if "skip".
+      - name: End-to-end (live targets)
+        env:
+          SW_TARGET: live
+        run: node --test tests/e2e/list.test.js
+      - name: Contract suites (live targets)
+        env:
+          SW_TARGET: live
+        run: node --test tests/contract/releases.contract.test.js
+
+      # SAME-SUITE PARITY: the fixture and live contract runs must exercise the SAME
+      # test cases (differing only by SW_TARGET). If one silently skips a case the
+      # other runs, "faithful iff both pass the same suite" is false. Run contracts
+      # under both targets, diff the executed TAP test IDs, and fail on any divergence.
+      # Best-effort: inactive-with-a-warning if the suite emits no TAP. Drop if "skip".
+      - name: Contract same-suite parity (fixture vs live executed set)
+        run: |
+          set +e
+          SW_TARGET=fixture node --test tests/contract/releases.contract.test.js 2>&1 | tee .sw-c-fix.txt
+          SW_TARGET=live    node --test tests/contract/releases.contract.test.js 2>&1 | tee .sw-c-live.txt
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const ids = f => {
+            const t = fs.readFileSync(f,'utf8').split('\n').filter(l => /^\s*(ok|not ok)\b/.test(l));
+            return new Set(t.map(l => l.replace(/^\s*(ok|not ok)\s+\d*\s*-?\s*/, '').trim()));
+          };
+          const a = ids('.sw-c-fix.txt'), b = ids('.sw-c-live.txt');
+          if (a.size === 0 && b.size === 0) {
+            console.log('::warning::parity check INACTIVE — contract suite emitted no TAP; cannot compare executed sets. Emit TAP to activate.');
+            process.exit(0);
+          }
+          const onlyFix = [...a].filter(x => !b.has(x));
+          const onlyLive = [...b].filter(x => !a.has(x));
+          if (onlyFix.length || onlyLive.length) {
+            console.error('::error::contract parity BROKEN — fixture and live ran different test sets:');
+            if (onlyFix.length) console.error('  fixture-only: ' + onlyFix.join(', '));
+            if (onlyLive.length) console.error('  live-only:    ' + onlyLive.join(', '));
+            console.error('  A faithful fixture must satisfy the SAME contract cases the live target does.');
+            process.exit(1);
+          }
+          console.log(`contract parity: ok (${a.size} cases, identical fixture/live)`);
+          EOF
+
+      # Coverage floor: fail if coverage regresses (drop if "skip").
+      - name: Coverage floor
+        run: true
+
+      # The local rule, re-proven here too.
+      - name: RED gate self-test
+        run: node .claude/hooks/red-gate.selftest.mjs

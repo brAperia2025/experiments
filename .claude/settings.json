@@ -1,0 +1,17 @@
+{
+  "$comment": "The sw-dev local wiring: ONE PreToolUse hook (red-gate). /sw-dev:init merges this `hooks` block into the target repo's .claude/settings.json idempotently (replace the sw-dev entry, do not append). The hook reads $CLAUDE_PROJECT_DIR/.claude/hooks/red-gate.mjs — the committed copy init materializes — so teammates get the same RED nudge. All other enforcement lives in CI (.github/workflows/), not here.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/red-gate.mjs\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

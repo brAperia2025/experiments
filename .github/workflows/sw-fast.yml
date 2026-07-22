@@ -1,0 +1,283 @@
+# TEMPLATE — /sw-dev:init customizes this into <repo>/.github/workflows/sw-fast.yml.
+#
+# Runs on every PR into the integration branch (dev). Jobs:
+#   fast — the DETERMINISTIC core (build/type/lint/unit-test/contracts-vs-fixtures/
+#          RED selftest/guards). This is the REQUIRED, must-be-green check.
+#   e2e  — (PR only) the full end-to-end suite vs fixtures. Outside-in means target
+#          e2e are written FAILING and stay red until their DAG subgraph lands, so
+#          this job REPORTS red honestly but is NOT a required check. It runs a bounded
+#          retry and writes a STABILITY signal (stable-red vs flaky) to the job summary
+#          so the adversarial review agent can tell a genuine red from a flake. The
+#          agent adjudicates the red set against the DAG (regression -> reject;
+#          not-yet-reached target red with its declared not-implemented SIGNATURE -> ok;
+#          own target still red -> reject) and its `adversarial-pass` label is the merge
+#          gate. See docs/proposals/0001 "Outside-in e2e".
+#   e2e-regression — (push to dev only) a DETERMINISTIC backstop independent of the LLM
+#          verdict: it caches the set of PASSING e2e tests from the previous dev tip and
+#          fails if any of them went green->red after a merge. This catches a regression
+#          a per-PR wrong-accept let through, the same day, not at prove.
+#
+# Required-check CONTEXTS (branch protection): the context is the JOB NAME. Require
+# `fast` and (from sw-review-gate) `require` on dev. Do NOT require `e2e` or
+# `e2e-regression` (e2e reports red honestly; e2e-regression only runs on push).
+#
+# The `run:` {{...}} placeholders are filled from .claude/sw.config.json (a step whose
+# command is "" / "skip" is DROPPED; if node --test tests/e2e/list.test.js is "skip", omit the whole `e2e` and
+# `e2e-regression` JOBS, not just their steps). The comment placeholders
+# ({{SETUP_TOOLCHAIN}}, {{INSTALL_DEPS}}) are filled from the DETECTED STACK by
+# /sw-dev:init. The selftest + guard steps are stack-agnostic and ALWAYS kept.
+# node --test tests/e2e/list.test.js and node --test tests/contract/releases.contract.test.js are the SAME commands sw-prove runs with SW_TARGET=live;
+# here they run with SW_TARGET=fixture.
+name: sw-fast
+
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: sw-fast-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fast:
+    name: fast
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the test-vs-source heuristic diffs against the base
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # --- Stack toolchain (init fills from the detected stack; drop if N/A) ---
+
+      # --- Config command surface (init emits one step per non-skipped gate) ---
+      - name: Test
+        run: node --test tests/cache.test.js tests/format.test.js
+
+      # Per-seam contract suites vs the FIXTURES — DETERMINISTIC (a fixture MUST
+      # satisfy its contract), so this stays in the required job. The SAME command runs
+      # vs the LIVE targets at prove-complete (sw-prove.yml) with SW_TARGET=live; that
+      # one-suite-two-targets pairing is what verifies the fixtures were faithful.
+      # Dropped if "skip".
+      - name: Contract suites (fixtures)
+        env:
+          SW_TARGET: fixture
+        run: node --test tests/contract/releases.contract.test.js
+
+      # --- The one local rule, re-proven on a clean clone -----------------------
+      - name: RED gate self-test
+        run: node .claude/hooks/red-gate.selftest.mjs
+
+      # All guards below scope to THIS PR's diff against the base commit SHA
+      # (github.event.pull_request.base.sha — always a fetched commit under
+      # fetch-depth: 0, independent of ref naming). On a push event BASE_SHA is
+      # empty and the PR-scoped guards skip. If the base cannot be diffed they FAIL
+      # LOUD (never silently narrow to one commit).
+
+      # --- Secret scan (zero-dependency; swap in gitleaks if you prefer) --------
+      - name: Secret scan (diff of this PR)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          node - <<'EOF'
+          const { execSync } = require('node:child_process');
+          const base = process.env.BASE_SHA || '';
+          if (!base) { console.log('not a PR — secret scan skipped (PR-scoped)'); process.exit(0); }
+          let diff;
+          try { diff = execSync(`git diff ${base}...HEAD`, {encoding:'utf8'}); }
+          catch { console.error(`::error::cannot diff against base ${base}; ensure actions/checkout uses fetch-depth: 0`); process.exit(1); }
+          const added = diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++'));
+          const patterns = [
+            [/AKIA[0-9A-Z]{16}/, 'AWS access key id'],
+            [/-----BEGIN (RSA|EC|OPENSSH|PGP) PRIVATE KEY-----/, 'private key'],
+            [/gh[pousr]_[A-Za-z0-9]{20,}/, 'GitHub token'],
+            [/xox[baprs]-[A-Za-z0-9-]{10,}/, 'Slack token'],
+            [/(?:secret|password|passwd|api[_-]?key|token)\s*[:=]\s*['"][^'"]{8,}['"]/i, 'inline credential'],
+          ];
+          const hits = [];
+          for (const line of added)
+            for (const [re, label] of patterns)
+              if (re.test(line)) hits.push(`${label}: ${line.trim().slice(0,120)}`);
+          if (hits.length) { console.error('LEAKED SECRETS:\n' + hits.join('\n')); process.exit(1); }
+          console.log('secret scan: clean');
+          EOF
+
+      # --- LLM-slop wordlist (deterministic; edit the list to taste) ------------
+      # NOTE: covers a fixed set of source extensions; add your stack's if missing.
+      - name: Banned slop words (added lines only)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          node - <<'EOF'
+          const { execSync } = require('node:child_process');
+          const banned = ['delve','leverage','seamless','robust','cutting-edge',
+            'in conclusion','it is important to note','elevate','unleash','harness the power'];
+          const base = process.env.BASE_SHA || '';
+          if (!base) { console.log('not a PR — slop check skipped (PR-scoped)'); process.exit(0); }
+          let diff;
+          try { diff = execSync(`git diff ${base}...HEAD -- '*.js' '*.jsx' '*.ts' '*.tsx' '*.mjs' '*.cjs' '*.py' '*.go' '*.rs' '*.rb' '*.java' '*.md'`, {encoding:'utf8'}); }
+          catch { console.error(`::error::cannot diff against base ${base}; ensure fetch-depth: 0`); process.exit(1); }
+          const added = diff.split('\n').filter(l => l.startsWith('+') && !l.startsWith('+++'));
+          const hits = [];
+          for (const line of added)
+            for (const w of banned)
+              if (line.toLowerCase().includes(w)) hits.push(`"${w}": ${line.trim().slice(0,120)}`);
+          if (hits.length) { console.error('BANNED SLOP WORDS in added lines:\n' + hits.join('\n')); process.exit(1); }
+          console.log('slop check: clean');
+          EOF
+
+      # --- Over-long function heuristic (LLMs write giant functions) ------------
+      # Best-effort brace-counting heuristic over CHANGED brace-language files only
+      # (not the whole repo — an unrelated legacy long function must not block your
+      # PR). It strips // line comments before counting and tolerates a signature
+      # whose opening brace lands a few lines down. It can still mis-count braces
+      # inside strings/regex/template-literals; treat a hit as "look here", tune CEIL.
+      - name: Function length ceiling
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          node - <<'EOF'
+          const { execSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const CEIL = 80;
+          const base = process.env.BASE_SHA || '';
+          if (!base) { console.log('not a PR — function-length check skipped (PR-scoped)'); process.exit(0); }
+          let names;
+          try { names = execSync(`git diff --name-only ${base}...HEAD -- '*.js' '*.jsx' '*.ts' '*.tsx' '*.mjs' '*.cjs'`, {encoding:'utf8'}); }
+          catch { console.error(`::error::cannot diff against base ${base}; ensure fetch-depth: 0`); process.exit(1); }
+          const files = names.split('\n').filter(f => f && fs.existsSync(f));
+          const strip = l => l.replace(/\/\/.*$/, '');
+          const offenders = [];
+          for (const f of files) {
+            const src = fs.readFileSync(f,'utf8').split('\n');
+            for (let i=0;i<src.length;i++) {
+              if (!/\b(function|=>)\b/.test(src[i])) continue;
+              // find the opening brace on this line or the next few (multi-line sig)
+              let open = -1;
+              for (let k=i;k<Math.min(i+4,src.length);k++) if (strip(src[k]).includes('{')) { open=k; break; }
+              if (open < 0) continue;
+              let depth=0;
+              for (let j=open;j<src.length;j++){
+                const s = strip(src[j]);
+                depth += (s.match(/{/g)||[]).length - (s.match(/}/g)||[]).length;
+                if (j>open && depth<=0){ if (j-i>CEIL) offenders.push(`${f}:${i+1} (${j-i} lines)`); break; }
+              }
+            }
+          }
+          if (offenders.length) { console.error(`Functions over ${CEIL} lines — split them:\n`+offenders.join('\n')); process.exit(1); }
+          console.log('function-length check: clean');
+          EOF
+
+      # --- Source-changed-without-tests heuristic (advisory unless you flip it) --
+      - name: Source without tests (warn)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          node - <<'EOF'
+          const { execSync } = require('node:child_process');
+          const base = process.env.BASE_SHA || '';
+          if (!base) { console.log('not a PR — source/test check skipped (PR-scoped)'); process.exit(0); }
+          let names;
+          try { names = execSync(`git diff --name-only ${base}...HEAD`, {encoding:'utf8'}); }
+          catch { console.error(`::error::cannot diff against base ${base}; ensure fetch-depth: 0`); process.exit(1); }
+          const changed = names.split('\n').filter(Boolean);
+          const isTest = f => /\.test\.[^.\\/]+$|_test\.|\.spec\./.test(f);
+          const src = changed.filter(f => /\.(js|jsx|ts|tsx|mjs|cjs|py|go|rs|rb|java)$/.test(f) && !isTest(f));
+          const tests = changed.filter(isTest);
+          if (src.length && !tests.length)
+            console.log('::warning::source files changed with no test changes: ' + src.join(', '));
+          else console.log('source/test balance: ok');
+          EOF
+
+  # The full end-to-end suite vs FIXTURES on a PR. Outside-in: target e2e are written
+  # failing and stay red until their DAG subgraph lands, so this job REPORTS red
+  # honestly and is NOT a required check. A bounded RETRY distinguishes a stable red
+  # from a flake; the STABILITY signal is written to the job summary for the review
+  # agent. Do NOT mark this job a required status check. Omit the job if node --test tests/e2e/list.test.js is
+  # "skip".
+  e2e:
+    name: e2e
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: End-to-end (fixtures) — reports red; retried for stability; adjudicated
+        env:
+          SW_TARGET: fixture
+        run: |
+          set +e
+          attempt() { node --test tests/e2e/list.test.js; }
+          attempt; a=$?
+          if [ $a -eq 0 ]; then
+            echo "e2e-stability: GREEN (passed first try)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          attempt; b=$?
+          if [ $b -eq 0 ]; then
+            echo "e2e-stability: FLAKY (red then green — do NOT treat any red as stable)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "e2e-stability: STABLE-RED (red on 2 runs — a real red for the adjudicator)" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Non-required job: surface red honestly (exit 1) with a stable-red signal.
+          exit 1
+
+  # DETERMINISTIC regression backstop on the integrated dev tip (push only). Caches
+  # the set of PASSING e2e test names from the previous run on this branch and fails
+  # if any previously-green test is now red — a regression that slipped a per-PR
+  # wrong-accept, caught independent of the LLM verdict. Best-effort: it parses TAP
+  # `ok`/`not ok` lines; if the runner emits no TAP it logs that the backstop is
+  # INACTIVE rather than passing silently. Omit the job if node --test tests/e2e/list.test.js is "skip".
+  e2e-regression:
+    name: e2e-regression
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Restore previous green e2e set
+        uses: actions/cache@v4
+        with:
+          path: .sw-e2e-green.json
+          key: sw-e2e-green-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            sw-e2e-green-${{ github.ref_name }}-
+      - name: Run e2e and diff green->red against the previous dev tip
+        env:
+          SW_TARGET: fixture
+        run: |
+          set +e
+          node --test tests/e2e/list.test.js 2>&1 | tee .sw-e2e-out.txt
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const out = fs.readFileSync('.sw-e2e-out.txt','utf8');
+          const lines = out.split('\n');
+          const tap = lines.filter(l => /^\s*(ok|not ok)\b/.test(l));
+          if (tap.length === 0) {
+            console.log('::warning::e2e-regression INACTIVE — the e2e command emitted no TAP (ok/not ok) lines, so a green->red diff cannot be computed. Emit TAP (e.g. node --test, pytest --tap, jest-tap-reporter) to activate this backstop.');
+            process.exit(0);
+          }
+          const name = l => l.replace(/^\s*(ok|not ok)\s+\d*\s*-?\s*/, '').trim();
+          const nowGreen = new Set(tap.filter(l => /^\s*ok\b/.test(l)).map(name));
+          const nowRed   = new Set(tap.filter(l => /^\s*not ok\b/.test(l)).map(name));
+          let prevGreen = [];
+          try { prevGreen = JSON.parse(fs.readFileSync('.sw-e2e-green.json','utf8')); } catch {}
+          const regressed = prevGreen.filter(n => nowRed.has(n));
+          // Persist the CURRENT green set for the next push to diff against.
+          fs.writeFileSync('.sw-e2e-green.json', JSON.stringify([...nowGreen], null, 0));
+          if (regressed.length) {
+            console.error('::error::e2e REGRESSION on dev — these were green on the previous tip and are now red:\n' + regressed.map(n => '  - ' + n).join('\n'));
+            process.exit(1);
+          }
+          console.log(`e2e-regression: clean (${nowGreen.size} green, ${nowRed.size} red; no green->red)`);
+          EOF

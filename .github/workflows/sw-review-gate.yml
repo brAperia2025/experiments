@@ -1,0 +1,104 @@
+# TEMPLATE — /sw-dev:init customizes this into <repo>/.github/workflows/sw-review-gate.yml.
+#
+# Makes the per-issue adversarial review a HARD merge gate instead of session
+# discipline. The fresh-context review agent applies the `adversarial-pass` label to a
+# PR when its verdict is pass; the `require` job fails until that label is present.
+#
+# Three jobs:
+#   require      — (pull_request) fails unless `adversarial-pass` is present. The
+#                  REQUIRED status check (context = job name `require`).
+#   dismiss      — (pull_request_target, synchronize) removes the label on new commits
+#                  so a prior pass cannot gate green over unreviewed follow-up commits.
+#                  Runs as pull_request_target so it has a write token even on FORK PRs
+#                  (the default pull_request token is read-only on forks). It checks out
+#                  NO code, so running in the base context with a token is safe.
+#   guard-label  — (pull_request_target, labeled) enforces that the label was applied by
+#                  a legitimate reviewer, not hand-applied by the PR author to self-merge.
+#                  Allowed appliers: anyone in the `SW_REVIEW_ACTORS` repo variable
+#                  (comma-separated logins — set this to your review bot/App for the
+#                  strong form); if that variable is unset, anyone OTHER than the PR
+#                  author. A disallowed applier gets the label removed and the job fails.
+#
+# Mark `sw-review-gate` (context `require`) a required check in branch protection.
+#
+# Stack-agnostic — no {{...}} to fill.
+name: sw-review-gate
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+  pull_request_target:
+    branches: [dev]
+    types: [synchronize, labeled]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: sw-review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  # New commits invalidate a prior pass: drop the label so `require` goes red until the
+  # reviewer re-applies it. pull_request_target => write token even on fork PRs.
+  dismiss:
+    name: dismiss
+    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Remove adversarial-pass on new commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr edit "${{ github.event.pull_request.number }}" \
+            --repo "${{ github.repository }}" \
+            --remove-label adversarial-pass || true
+          echo "New commits pushed — adversarial-pass cleared; re-review required."
+
+  # A self-applied label must not gate a merge. Verify the applier, else strip it.
+  guard-label:
+    name: guard-label
+    if: github.event_name == 'pull_request_target' && github.event.action == 'labeled' && github.event.label.name == 'adversarial-pass'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the labeling actor is a legitimate reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLIER: ${{ github.event.sender.login }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          ALLOW: ${{ vars.SW_REVIEW_ACTORS }}
+        run: |
+          allowed=false
+          if [ -n "$ALLOW" ]; then
+            IFS=',' read -ra A <<< "$ALLOW"
+            for x in "${A[@]}"; do [ "$(echo "$x" | xargs)" = "$APPLIER" ] && allowed=true; done
+          else
+            [ "$APPLIER" != "$AUTHOR" ] && allowed=true
+          fi
+          if [ "$allowed" != "true" ]; then
+            gh pr edit "${{ github.event.pull_request.number }}" \
+              --repo "${{ github.repository }}" \
+              --remove-label adversarial-pass || true
+            echo "::error::adversarial-pass applied by '$APPLIER' — not a permitted reviewer"
+            echo "::error::(PR author cannot self-approve; set the SW_REVIEW_ACTORS repo variable to"
+            echo "::error::your review bot/App for the strong form). Label removed; re-review required."
+            exit 1
+          fi
+          echo "adversarial-pass applied by permitted reviewer '$APPLIER'."
+
+  require:
+    name: require
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the adversarial-pass label
+        run: |
+          if [ "${{ contains(github.event.pull_request.labels.*.name, 'adversarial-pass') }}" != "true" ]; then
+            echo "::error::This PR is missing the 'adversarial-pass' label. A fresh-context"
+            echo "::error::adversarial review must pass and label the PR before it can merge."
+            echo "::error::If the review found a code gap, fix it in GREEN; if it found a bad"
+            echo "::error::test, go back to RED (red-reset -> fix test -> red-prove) — then re-review."
+            exit 1
+          fi
+          echo "adversarial-pass label present — review gate satisfied."

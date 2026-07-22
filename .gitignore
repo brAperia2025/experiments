@@ -1,0 +1,3 @@
+# sw-dev local state (RED marker) — never committed; branch-scoped, ephemeral
+.sw/
+node_modules/
